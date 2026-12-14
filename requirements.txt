@@ -1,0 +1,13 @@
+streamlit
+streamlit-aggrid
+yfinance
+pandas
+numpy
+DateTime
+#pandas-ta==0.4.67b0
+TA-Lib
+matplotlib
+ta
+plotly
+#re
+#mplfinance==0.12.10b0
