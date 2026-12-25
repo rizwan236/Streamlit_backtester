@@ -325,6 +325,13 @@ def summary(market: Market, symbols, start, end) -> pd.DataFrame:
     return out
 
 
+def with_missing(table: pd.DataFrame, symbols) -> pd.DataFrame:
+    """The summary table plus an empty row for every symbol it lacks."""
+    out = table.reindex([*table.index, *(s for s in symbols if s not in table.index)])
+    out["Trend"] = [trend if isinstance(trend, list) else [] for trend in out["Trend"]]
+    return out
+
+
 def correlation(close: pd.DataFrame, freq: str, method: str, min_obs: int) -> tuple[pd.DataFrame, int]:
     """(correlation of simple returns, number of returns in the longest series)."""
     wide = last_per_period(close, freq)
@@ -710,7 +717,7 @@ TREND_CELL = JsCode("""class {
     this.gui = document.createElement('div');
     this.gui.style.height = '100%';
     const v = (p.value || '').split(',').map(Number), lo = Math.min(...v), hi = Math.max(...v);
-    if (v.length < 2) return;
+    if (v.length < 2) { this.gui.textContent = p.value ? '' : 'No data'; return; }
     const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg'), line = document.createElementNS(ns, 'polyline');
     svg.setAttribute('viewBox', '0 0 100 30');
     svg.setAttribute('preserveAspectRatio', 'none');
@@ -1072,11 +1079,12 @@ def page_stocks(app: App) -> None:
 
     stocks = indices[sector].stocks
     found = rank_by_score(app.market, [s for s in stocks if s in app.market.symbols and s != BENCHMARK])
-    missing = [s for s in stocks if s not in app.market.symbols]
     wide = series(app.market, BASE, [*found, sector, BENCHMARK], start, end, rebase)
     plotted = [s for s in found if s in wide]
+    missing = [s for s in stocks if s not in wide]
     if not plotted:
         st.warning("None of this sector's stocks have prices in this period. Choose another sector or a longer period.")
+        st.caption(f"Its stocks: {', '.join(missing)}.")
         return
 
     marked_key = f"marked_{sector}"
@@ -1095,11 +1103,12 @@ def page_stocks(app: App) -> None:
     if len(plotted) > len(marked):
         st.caption("Grey lines are the sector's other stocks. Point at a line to see its name.")
     if missing:
-        st.caption(f"{len(missing)} of {len(stocks)} stocks have no price data: {', '.join(missing)}.")
+        st.caption(f"{len(missing)} of {len(stocks)} stocks have no price data in this period: {', '.join(missing)}. "
+                   "They are at the end of the table.")
     show_numbers(wide, app.name, "numbers_stocks")
 
     st.header(f"{indices[sector].name} stocks, best score first")
-    show_ranking(summary(app.market, [*found, BENCHMARK], start, end), app, "Stock", sector)
+    show_ranking(with_missing(summary(app.market, [*found, BENCHMARK], start, end), stocks), app, "Stock", sector)
 
 
 def page_rotation(app: App) -> None:
@@ -1435,6 +1444,8 @@ def self_test() -> None:
         assert table.at["A", "Year"] == 25 and np.isnan(table.at["FLAT", "Year"])  # 999 is older than 52 weeks
         assert round(table.at["A", "Return1M"], 6) == -50 and round(table.at["A", "Return3M"], 6) == 50 and round(table.at["A", "ReturnAll"], 2) == -98.5
         assert summary(m, ["TJI_A"], pd.Timestamp("2027-01-01"), None).empty  # no trading days in the period
+        gone = with_missing(summary(m, ["TJI_A"], DAYS[3], DAYS[5]), ["GONE", "TJI_A"])
+        assert list(gone.index) == ["TJI_A", "GONE"] and gone.at["GONE", "Trend"] == [] and np.isnan(gone.at["GONE", "Score"])
         gaps = Market({"Close": pd.DataFrame({"A": [1, np.nan], "B": [np.nan] * 2}, index=DAYS[:2])}, None)
         assert latest(gaps, "Close")["A"] == 1 and np.isnan(latest(gaps, "Close")["B"])  # last known value, or none
 
