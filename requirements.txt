@@ -1,5 +1,5 @@
-streamlit
-streamlit-aggrid
+streamlit==1.69.0
+streamlit-aggrid==1.2.1.post2
 yfinance
 pandas
 numpy
@@ -11,3 +11,10 @@ ta
 plotly
 #re
 #mplfinance==0.12.10b0
+
+
+#streamlit==1.68.0
+#streamlit-aggrid==1.2.1.post2
+#pandas==3.1.2
+#numpy==2.5.5
+#plotly==7.2.0
