@@ -312,7 +312,7 @@ def summary(market: Market, symbols, start, end) -> pd.DataFrame:
     close = series(market, "Close", symbols, start, end)
     out = pd.DataFrame({"Return": gain(close) if len(close) else np.nan},
                        index=close.columns)
-    for metric in ("Score", "MRP", "DD_PCT"):
+    for metric in ("Score", "MRP", "DD_PCT", RSI):
         out[metric] = latest(market, metric).reindex(out.index)
     # These always end at the latest date, whatever the window.
     history, today = market.panels["Close"][out.index], market.dates[-1]
@@ -818,8 +818,9 @@ def show_ranking(table: pd.DataFrame, app: App, first_column: str, key: str) -> 
         number_column("ReturnAll", "Return full", 1, "From the first price in the data to the latest.", sign=True, unit="%"),
         number_column("MRP", "Strength vs Nifty", 2, METRICS["MRP"].help),
         number_column("DD_PCT", "Below peak", 1, METRICS["DD_PCT"].help, unit="%"),
+        number_column(RSI, "avgRSI", 0, RSI_HELP),
         year_column(), trend_column(), text_column("Symbol", "Symbol", width=150),
-    ], {"Score": 2, "Return1M": 1, "Return3M": 1, "Return6M": 1, "ReturnAll": 1, "MRP": 2, "DD_PCT": 1, "Year": 0}, key)
+    ], {"Score": 2, "Return1M": 1, "Return3M": 1, "Return6M": 1, "ReturnAll": 1, "MRP": 2, "DD_PCT": 1, RSI: 0, "Year": 0}, key)
     if chosen is not None and chosen["Open"].iloc[0]:
         sector = chosen["Symbol"].iloc[0]
         st.session_state["index"] = sector
