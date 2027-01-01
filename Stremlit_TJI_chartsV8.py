@@ -980,9 +980,9 @@ def prepare_sector_state(app: App) -> None:
     if ss.get("_bounds") != bounds:
         ss["_bounds"] = ss["score_range"] = bounds
     if "selected" not in ss:
-        ss["selected"] = app.sectors[:5]
+        ss["selected"] = app.sectors[:15]
     ss["selected"] = [s for s in ss["selected"] if s in app.sectors]
-    ss["top_n"] = min(ss.get("top_n", 5), len(app.sectors))
+    ss["top_n"] = min(ss.get("top_n", 15), len(app.sectors))
     low, high = ss["score_range"]
     # A sector without a score is only filtered out once the range has been narrowed.
     ss["_in_range"] = lambda s: (low, high) == bounds if pd.isna(scores[s]) else low <= scores[s] <= high
