@@ -831,7 +831,8 @@ def show_ranking(table: pd.DataFrame, app: App, first_column: str, key: str) -> 
 # ══════════════════════════════════════════════════════════════════════════════
 # After an hour the old prices keep showing while new ones load in the background, so nobody has to wait.
 @st.cache_resource(ttl=3600, refresh_mode="background", show_spinner="Getting the latest prices. The first start takes about 20 seconds.")
-def get_market() -> Market:
+def get_market(columns: tuple[str, ...]) -> Market:
+    """`columns` is only a cache key: an app that keeps running while this file is updated must load newly used columns."""
     return load_market()
 
 
@@ -1224,7 +1225,7 @@ def show_found(app: App, table: pd.DataFrame, columns: list[dict], decimals: dic
     chosen = show_grid(table, columns, decimals, "screener", max_height=640)
     if chosen is not None:
         stock = chosen["Stock"].iloc[0]
-        st.session_state["stock"], st.session_state["chart_compare"] = stock, []
+        st.session_state["stock"], st.session_state["chart_compare"] = stock, [BENCHMARK]
         st.switch_page(app.chart_page, query_params={"stock": stock})
 
 
@@ -1237,7 +1238,7 @@ def page_chart(app: App) -> None:
         stock = dropdown("Stock", app.stocks, "stock", app.stocks[0], width=260)
         start, end = period_control(app.market)
     options = [s for s in (BENCHMARK, *app.stocks) if s in app.market.symbols and s != stock]
-    st.session_state["chart_compare"] = [s for s in st.session_state.get("chart_compare", []) if s in options]
+    st.session_state["chart_compare"] = [s for s in st.session_state.get("chart_compare", [BENCHMARK]) if s in options]
     others = st.multiselect("Compare with up to 7 others", options, key="chart_compare", format_func=app.name,
                             max_selections=len(LINE_COLORS) - 1, placeholder="Choose stocks or the Nifty 50", **KEEP)
     log_change("stock", stock)
@@ -1409,7 +1410,7 @@ def main() -> None:
         log("session_start")
 
     try:
-        market = get_market()
+        market = get_market(tuple(COLUMNS))
     except DataLoadError as exc:
         load_error(exc)
         return
