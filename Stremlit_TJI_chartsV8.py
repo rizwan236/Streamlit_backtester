@@ -86,7 +86,7 @@ METRICS: dict[str, Metric] = {
     "RS": Metric("Relative strength (RS)", "Strength against the Nifty 50."),
     "niftyClose": Metric("Nifty 50 close", "Close of the Nifty 50."),
 }
-RSI = "RSI_e"
+RSI = "avgRSI"
 COLUMNS = [*METRICS, RSI, "Volume"]  # the last two are only used by the screener, so they are not offered as measures
 # The data file writes 0 for these until enough history exists. Those zeros are "not computed".
 WARMUP_ZERO = {RSI, "Stock_Cumulative_Return", "MRP", "MRP13", "MRP25", "Beta", "Score", "SMA_200C", "RS"}
@@ -515,13 +515,14 @@ CSS = f"""<style>
 STRENGTH_WINDOWS = {"3 months": 63, "6 months": 126}
 RECENT_WINDOWS = {"1 week": 5, "2 weeks": 10, "1 month": 21}
 PERIODS = {"1M": 1, "3M": 3, "6M": 6, "All": None, "Custom": None}
+RSI_HELP = "Average RSI, as supplied in the data file. Below 30 is often called oversold, above 70 overbought."
 HEATMAP_SKIP = {BASE, "Close", "niftyClose"}
 # How a control keeps its value. LINK also puts it in the page address, so a refresh or a shared link restores it.
 LINK = {"bind": "query-params"}
 KEEP = {"persist_state": "session"}
 
 PAGES = {"Compare": "show_chart", "Rotation": "cycle", "Stocks": "account_tree", "Screener": "filter_alt",
-         "Heatmap": "grid_on", "Correlation": "join_inner", "Alerts": "notifications", "Usage": "bar_chart"}  # name: icon
+         "Price chart": "candlestick_chart", "Heatmap": "grid_on", "Correlation": "join_inner", "Alerts": "notifications", "Usage": "bar_chart"}  # name: icon
 
 
 def apply_theme() -> None:
@@ -530,7 +531,7 @@ def apply_theme() -> None:
         for key, value in THEME.items():
             st_config.set_option(f"theme.{key}", value)
         # Name the pages before the rerun, or a link to any page but the first would open the first one.
-        st.navigation([st.Page(lambda: None, title=name, url_path=name.lower(), default=name == "Compare") for name in PAGES],
+        st.navigation([st.Page(lambda: None, title=name, url_path=name.lower().replace(" ", "-"), default=name == "Compare") for name in PAGES],
                       position="hidden")
         st.rerun()
 
@@ -737,7 +738,7 @@ OPEN_CELL = JsCode("""class {
   init(p) {
     this.gui = document.createElement(p.value ? 'button' : 'span');
     if (!p.value) return;
-    this.gui.textContent = 'View stocks';
+    this.gui.textContent = p.text || p.value;
     this.gui.style.cssText = 'all:unset;cursor:pointer;text-decoration:underline;color:' + p.color;
     this.gui.onfocus = () => { this.gui.style.outline = '2px solid ' + p.color; };
     this.gui.onblur = () => { this.gui.style.outline = ''; };
@@ -808,7 +809,7 @@ def show_ranking(table: pd.DataFrame, app: App, first_column: str, key: str) -> 
     table["Open"] = [first_column == "Sector" and s in app.sectors for s in table.index]
     chosen = show_grid(table, [
         text_column("Name", first_column, pinned="left"),
-        {"field": "Open", "headerName": "Stocks", "width": 95, "cellRenderer": OPEN_CELL, "cellRendererParams": {"color": TEXT},
+        {"field": "Open", "headerName": "Stocks", "width": 95, "cellRenderer": OPEN_CELL, "cellRendererParams": {"color": TEXT, "text": "View stocks"},
          "filter": False, "sortable": False, "hide": first_column != "Sector"},
         bar_column("Score", "Score", 2, METRICS["Score"].help, table["Score"].max()),
         number_column("Return1M", "Return 1M", 1, "The last month, whatever period is chosen.", sign=True, unit="%"),
@@ -912,9 +913,15 @@ class App(NamedTuple):
     names: dict[str, str]
     alerts: pd.DataFrame
     stocks_page: object = None
+    chart_page: object = None
 
     def name(self, symbol: str) -> str:
         return self.names.get(symbol, symbol)
+
+    @property
+    def stocks(self) -> list[str]:
+        """^ and TJI_ are indices; the suffix leaves out the odd ones such as BTC-USD."""
+        return [s for s in self.market.symbols if s.endswith((".NS", ".BO")) and not s.startswith(("^", TJI_PREFIX))]
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -925,6 +932,7 @@ def sector_controls(app: App) -> list[str]:
     ss = st.session_state
     with st.sidebar:
         st.header("Sectors")
+        st.caption(f"{len(app.sectors)} TJI sectors in total")
         n = st.number_input("How many to pick by score", 1, len(app.sectors), key="top_n", **KEEP)
         c_top, c_bottom = st.columns(2)
         ranked = [s for s in app.sectors if ss["_in_range"](s)]
@@ -1160,8 +1168,7 @@ def page_screener(app: App) -> None:
         indices = get_indices()
     except DataLoadError:
         indices = {}  # only the Sectors column needs it
-    # ^ and TJI_ are indices; the suffix leaves out the odd ones such as BTC-USD.
-    stocks = [s for s in app.market.symbols if s.endswith((".NS", ".BO")) and not s.startswith(("^", TJI_PREFIX))]
+    stocks = app.stocks
     c1, c2, c3, c4, c5 = st.columns(5, vertical_alignment="bottom")
     score = c1.number_input("Score at least", value=None, step=0.1, key="scr_score", placeholder="Any", **LINK, help=METRICS["Score"].help)
     strength = c2.number_input("Strength vs Nifty at least", value=None, step=0.1, key="scr_mrp", placeholder="Any", **LINK,
@@ -1173,7 +1180,7 @@ def page_screener(app: App) -> None:
     traded = c4.number_input("Daily trade at least (₹ lakh)", min_value=0.0, value=None, step=10.0, key="scr_traded", placeholder="Any", **LINK,
                              help="Price × volume on a typical day: the median of the last 20 sessions. 1 lakh is ₹100,000. "
                                   "Clear the box to include stocks that barely trade.")
-    rsi = c5.slider("RSI between", 0, 100, (0, 100), key="scr_rsi", **LINK, help="Below 30 is often called oversold, above 70 overbought.")
+    rsi = c5.slider("avgRSI between", 0, 100, (0, 100), key="scr_rsi", **LINK, help=RSI_HELP)
 
     found = screen(app.market, stocks, score, strength, drawdown, rsi, traded)
     sectors_of: dict[str, list[str]] = {}
@@ -1182,7 +1189,7 @@ def page_screener(app: App) -> None:
             sectors_of.setdefault(stock, []).append(index.name)
     found["Year"] = year_position(app.market, found.index)
     found["Sectors"] = [", ".join(sectors_of.get(s, [])) for s in found.index]
-    table = found.rename(columns={"Close": "Price", "MRP": "Strength vs Nifty", "DD_PCT": "Below peak (%)", RSI: "RSI",
+    table = found.rename(columns={"Close": "Price", "MRP": "Strength vs Nifty", "DD_PCT": "Below peak (%)",
                                   "Traded": "Daily trade (₹ lakh)", "Year": "52-week position (%)"}).round(
                                       {"Daily trade (₹ lakh)": 1, "52-week position (%)": 1})
     table.insert(0, "Stock", table.index)
@@ -1198,17 +1205,61 @@ def page_screener(app: App) -> None:
     close = app.market.panels["Close"][found.index].loc[start:end]
     price, trade = (JsCode("function(p) { return p.value == null ? '' : p.value.toLocaleString(undefined, "
                            f"{{minimumFractionDigits: {n}, maximumFractionDigits: {n}}}); }}") for n in (2, 1))
-    st.fragment(show_grid)(found.assign(Stock=found.index, Trend=trend_points(close)), [
-        text_column("Stock", "Stock", pinned="left"),
+    show_found(app, found.assign(Stock=found.index, Trend=trend_points(close)), [
+        text_column("Stock", "Stock", pinned="left", cellRenderer=OPEN_CELL, cellRendererParams={"color": TEXT},
+                    headerTooltip="Click a stock to open its price chart."),
         number_column("Close", "Price", 2, "The latest close.", valueFormatter=price),
         number_column("Score", "Score", 2, METRICS["Score"].help),  # no bar: one extreme score would flatten all the others
         number_column("MRP", "Strength vs Nifty", 2, METRICS["MRP"].help),
         number_column("DD_PCT", "Below peak", 1, METRICS["DD_PCT"].help, unit="%"),
-        number_column(RSI, "RSI", 0, "Below 30 is often called oversold, above 70 overbought."),
+        number_column(RSI, "avgRSI", 0, RSI_HELP),
         number_column("Traded", "Daily trade (₹ lakh)", 1, "Price × volume on a typical day: the median of the last 20 sessions.",
                       valueFormatter=trade, width=110),
         year_column(), trend_column(), text_column("Sectors", "Sectors", width=240, tooltipField="Sectors"),
-    ], {"Close": 2, "Score": 2, "MRP": 2, "DD_PCT": 1, RSI: 0, "Traded": 1, "Year": 0}, "screener", max_height=640)
+    ], {"Close": 2, "Score": 2, "MRP": 2, "DD_PCT": 1, RSI: 0, "Traded": 1, "Year": 0})
+
+
+@st.fragment
+def show_found(app: App, table: pd.DataFrame, columns: list[dict], decimals: dict[str, int]) -> None:
+    chosen = show_grid(table, columns, decimals, "screener", max_height=640)
+    if chosen is not None:
+        stock = chosen["Stock"].iloc[0]
+        st.session_state["stock"], st.session_state["chart_compare"] = stock, []
+        st.switch_page(app.chart_page, query_params={"stock": stock})
+
+
+def page_chart(app: App) -> None:
+    st.title("Price chart")
+    if not app.stocks:
+        st.warning("The price file has no stocks.")
+        return
+    with st.container(horizontal=True, vertical_alignment="bottom", gap="medium"):
+        stock = dropdown("Stock", app.stocks, "stock", app.stocks[0], width=260)
+        start, end = period_control(app.market)
+    options = [s for s in (BENCHMARK, *app.stocks) if s in app.market.symbols and s != stock]
+    st.session_state["chart_compare"] = [s for s in st.session_state.get("chart_compare", []) if s in options]
+    others = st.multiselect("Compare with up to 7 others", options, key="chart_compare", format_func=app.name,
+                            max_selections=len(LINE_COLORS) - 1, placeholder="Choose stocks or the Nifty 50", **KEEP)
+    log_change("stock", stock)
+
+    wide = series(app.market, BASE if others else "Close", [stock, *others], start, end)
+    missing = [app.name(s) for s in (stock, *others) if s not in wide]
+    if wide.empty:
+        st.warning("There are no prices in this period. Choose a longer period or another stock.")
+        return
+    colors = color_slots("_chart_colors", [s for s in wide if s != BENCHMARK])
+    names = ", ".join(app.name(s) for s in wide)
+    show(line_chart(wide, colors, app.name, on_phone()), f"Prices of {names} from {day(start)} to {day(end)}")
+    if others:
+        st.caption("Every line starts at 1,000, so you can compare growth directly.")
+        late = [f"{app.name(s)} ({day(first)})" for s in wide if (first := wide[s].first_valid_index()) > wide.index[0]]
+        if late:
+            st.caption(f"Prices start later for {', '.join(late)}. These lines start at 1,000 on that day.")
+    else:
+        st.caption(f"Closing price in rupees. It changed {gain(wide)[stock]:+.1f}% in this period. Add a stock above to compare growth.")
+    if missing:
+        st.caption(f"No prices in this period for {', '.join(missing)}.")
+    show_numbers(wide, app.name, "numbers_chart")
 
 
 def page_heatmap(app: App) -> None:
@@ -1376,15 +1427,15 @@ def main() -> None:
     if ss["store"]["alerts"] and "Score" in market.panels:
         app = app._replace(alerts=evaluate_alerts(market.panels["Score"][sectors], ss["store"]["alerts"], ss["selected"]))
 
-    views = dict(zip(PAGES, (page_compare, page_rotation, page_stocks, page_screener, page_heatmap, page_correlation,
-                             page_alerts, page_usage), strict=True))
+    views = dict(zip(PAGES, (page_compare, page_rotation, page_stocks, page_screener, page_chart, page_heatmap,
+                             page_correlation, page_alerts, page_usage), strict=True))
     titles = {"Alerts": f"Alerts ({len(app.alerts)})"} if len(app.alerts) else {}
     # `app` is looked up when the page runs, so it can be completed below.
     pages = {name: st.Page(lambda view=view: view(app), title=titles.get(name, name), icon=f":material/{PAGES[name]}:",
-                           url_path=name.lower(), default=name == "Compare") for name, view in views.items()}
-    app = app._replace(stocks_page=pages["Stocks"])
+                           url_path=name.lower().replace(" ", "-"), default=name == "Compare") for name, view in views.items()}
+    app = app._replace(stocks_page=pages["Stocks"], chart_page=pages["Price chart"])
     page = st.navigation(list(pages.values()), position="top")
-    view_name = page.url_path.capitalize() or "Compare"
+    view_name = page.url_path.replace("-", " ").capitalize() or "Compare"
     st.set_page_config(page_title=f"{view_name} | TJI sectors")
     log_change("view", view_name)
     if market.warning:
