@@ -87,7 +87,8 @@ METRICS: dict[str, Metric] = {
     "niftyClose": Metric("Nifty 50 close", "Close of the Nifty 50."),
 }
 RSI = "avgRSI"
-COLUMNS = [*METRICS, RSI, "Volume"]  # the last two are only used by the screener, so they are not offered as measures
+CANDLE = ["Open", "High", "Low", "Close"]
+COLUMNS = [*METRICS, RSI, "Volume", "Open", "High", "Low"]  # those after METRICS are not offered as measures
 # The data file writes 0 for these until enough history exists. Those zeros are "not computed".
 WARMUP_ZERO = {RSI, "Stock_Cumulative_Return", "MRP", "MRP13", "MRP25", "Beta", "Score", "SMA_200C", "RS"}
 
@@ -146,7 +147,7 @@ def build_panels(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
             continue
         grid = np.full((len(dates), len(symbols)), np.nan)
         grid[rows, cols] = pd.to_numeric(df[metric], errors="coerce").to_numpy(dtype="float64")[keep]
-        if metric == "Close":
+        if metric in CANDLE:
             grid[~(grid > 0)] = np.nan
         elif metric in WARMUP_ZERO:
             grid[~np.maximum.accumulate(np.nan_to_num(grid) != 0, axis=0)] = np.nan  # zeros before a symbol's first value
@@ -251,6 +252,17 @@ def readable_name(text) -> str:
 def to_base(wide: pd.DataFrame) -> pd.DataFrame:
     """Each column rescaled to 1000 at its first value."""
     return wide / wide.bfill().iloc[0] * 1000.0 if len(wide) else wide
+
+
+def moving_averages(close: pd.Series, windows: list[int]) -> pd.DataFrame:
+    """Average close over the last n sessions, empty until n exist. Pass the full history, not just the period shown."""
+    close = close.dropna()
+    return pd.DataFrame({f"{n}-day average": close.rolling(n).mean() for n in windows}, index=close.index)
+
+
+def scaled_to(line: pd.Series, price: pd.Series) -> pd.Series:
+    """`line` on the scale of `price`, so that both start at the same value."""
+    return line / line.bfill().iloc[0] * price.iloc[0]
 
 
 def series(market: Market, metric: str, symbols, start=None, end=None, rebase: bool = True) -> pd.DataFrame:
@@ -503,6 +515,8 @@ THEME = {
 # Checked for colour-blind separation and contrast on INK. The order matters: don't shuffle or extend it.
 LINE_COLORS = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263"]
 CONTEXT_LINE = "#4A5D70"
+UP, DOWN = "#0aac23", "#eb6263"
+AVERAGES = {20: "#d28e05", 50: "#9887ef", 200: "#338ced"}  # days: colour, none of them close to a candle's
 DIVERGING = [[0, "#eb6263"], [0.5, "#2C3B4B"], [1, "#338ced"]]
 SEQUENTIAL = [[0, "#16304D"], [0.5, "#2370cd"], [1, "#cce3fd"]]
 
@@ -578,6 +592,73 @@ def on_phone() -> bool:
     return "Mobi" in st.context.headers.get("User-Agent", "")
 
 
+def nifty_marks(drawn: pd.Series, values: pd.Series) -> tuple[list[dict], list[dict], list[dict]]:
+    """Notes, vertical lines and dots at the Nifty's high and low. `drawn` is the plotted line, `values` the numbers to name."""
+    drawn = drawn.dropna()
+    middle = drawn.index[0] + (drawn.index[-1] - drawn.index[0]) / 2
+    notes, verticals, dots = [], [], []
+    for word, when, row, color in (("high", drawn.idxmax(), 18, UP), ("low", drawn.idxmin(), 0, DOWN)):
+        # Above the plot, on a row each so that close dates don't overlap, and growing away from the nearer edge.
+        notes.append(dict(x=when, y=1, yref="paper", yanchor="bottom", yshift=row, showarrow=False,
+                          xanchor="left" if when < middle else "right",
+                          text=f"Nifty {word} {number(values[when])}, {day(when)}", font=dict(size=13, color=TEXT)))
+        verticals.append(dict(type="line", x0=when, x1=when, y0=0, y1=1, yref="paper", layer="below",
+                              line=dict(color=color, width=1.5, dash="dash")))
+        dots.append(dict(type="scatter", x=[when], y=[drawn[when]], mode="markers", hoverinfo="skip", showlegend=False,
+                         marker=dict(size=8, color="#FFFFFF", line=dict(color=INK, width=2))))
+    return notes, verticals, dots
+
+
+def end_labels(lines: list[tuple[str, str, float, float]], gap: float, top: float) -> list[dict]:
+    """Names to the right of the plot, from (name, colour, height of the line's end, number to show)."""
+    lines = sorted(lines, key=lambda line: line[2])
+    return [dict(x=1, xref="paper", y=y, xanchor="left", xshift=8, showarrow=False, align="left",
+                 text=f"<span style='color:{color}'>●</span> {name}  <span style='color:{MUTED}'>{number(value)}</span>")
+            for (name, color, _, value), y in zip(lines, spread([float(line[2]) for line in lines], gap, top), strict=True)]
+
+
+def candle_chart(prices: pd.DataFrame, averages: pd.DataFrame, name: str, nifty: pd.Series | None, phone: bool = False) -> go.Figure:
+    """One stock: candles with its moving averages and, if given, the Nifty scaled to the same start. Volume is below."""
+    days = prices.index
+    rising = prices["Close"] >= prices["Open"]
+    traces = [dict(type="candlestick", x=days, **{c.lower(): prices[c] for c in CANDLE}, name=name, yhoverformat=",.2f",
+                   increasing=dict(line=dict(color=UP, width=1), fillcolor=UP), decreasing=dict(line=dict(color=DOWN, width=1), fillcolor=DOWN))]
+    last = prices["Close"].iloc[-1]
+    notes, verticals, labels = [], [], [(name, UP if rising.iloc[-1] else DOWN, last, last)]
+    heights = [prices["Low"].min(), prices["High"].max()]
+    for n, color in AVERAGES.items():
+        label = f"{n}-day average"
+        if label not in averages or averages[label].isna().all():
+            continue
+        line = averages[label].dropna()
+        traces.append(dict(type="scatter", x=line.index, y=line, name=label, mode="lines",
+                           line=dict(color=color, width=2), hovertemplate="%{y:,.2f}"))
+        labels.append((label, color, line.iloc[-1], line.iloc[-1]))
+        heights += [line.min(), line.max()]
+    if nifty is not None:
+        drawn = scaled_to(nifty, prices["Close"])
+        traces.append(dict(type="scatter", x=days, y=drawn, name="Nifty 50", mode="lines", customdata=nifty,
+                           line=dict(color="#FFFFFF", width=1.6, dash="dot"), hovertemplate="%{customdata:,.2f}"))
+        notes, verticals, dots = nifty_marks(drawn, nifty)
+        traces += dots
+        labels.append(("Nifty 50", "#FFFFFF", drawn.ffill().iloc[-1], nifty.ffill().iloc[-1]))
+        heights += [drawn.min(), drawn.max()]
+    if "Volume" in prices:
+        traces.append(dict(type="bar", x=days, y=prices["Volume"], name="Volume", yaxis="y2", hovertemplate="%{y:,.0f}",
+                           marker=dict(color=np.where(rising, UP, DOWN), opacity=0.6, line=dict(width=0))))
+    lo, hi = min(heights), max(heights)
+    pad = (hi - lo or hi) * 0.07
+    if not phone:
+        notes += end_labels(labels, (hi - lo + 2 * pad) / 18, hi + pad / 2)
+    closed = pd.date_range(days[0], days[-1]).difference(days)  # no gaps for weekends and holidays
+    return figure(traces, 660, dict(showgrid=False, hoverformat="%d %b %Y", anchor="y2", rangeslider=dict(visible=False),
+                                    rangebreaks=[dict(values=closed.strftime("%Y-%m-%d").tolist())]),
+                  dict(range=[lo - pad, hi + pad], nticks=7, domain=[0.24, 1]),
+                  yaxis2=dict(domain=[0, 0.18], title=dict(text="Volume", font=dict(color=MUTED)), nticks=3, gridcolor=LINE,
+                              zeroline=False, tickfont=dict(color=MUTED), automargin=True),
+                  margin=dict(l=8, r=8 if phone else 185, t=44, b=8), annotations=notes, shapes=verticals, hovermode="x unified", bargap=0.2)
+
+
 def line_chart(wide: pd.DataFrame, colors: dict[str, str], name_of, phone: bool = False) -> go.Figure:
     """Coloured lines are named at their right-hand end; the rest stay grey and show their name on hover.
 
@@ -599,23 +680,11 @@ def line_chart(wide: pd.DataFrame, colors: dict[str, str], name_of, phone: bool 
     lo, hi = float(np.nanmin(wide.to_numpy())), float(np.nanmax(wide.to_numpy()))
     pad = (hi - lo or abs(hi) or 1) * 0.07
     if BENCHMARK in wide:
-        bench = wide[BENCHMARK].dropna()
-        middle = wide.index[0] + (wide.index[-1] - wide.index[0]) / 2
-        for word, when, row, color in (("high", bench.idxmax(), 18, "#0aac23"), ("low", bench.idxmin(), 0, "#eb6263")):
-            # Above the plot, on a row each so that close dates don't overlap, and growing away from the nearer edge.
-            notes.append(dict(x=when, y=1, yref="paper", yanchor="bottom", yshift=row, showarrow=False,
-                              xanchor="left" if when < middle else "right",
-                              text=f"Nifty {word} {number(bench[when])}, {day(when)}", font=dict(size=13, color=TEXT)))
-            verticals.append(dict(type="line", x0=when, x1=when, y0=0, y1=1, yref="paper", layer="below",
-                                  line=dict(color=color, width=1.5, dash="dash")))
-            traces.append(dict(type="scatter", x=[when], y=[bench[when]], mode="markers", hoverinfo="skip", showlegend=False,
-                               marker=dict(size=8, color="#FFFFFF", line=dict(color=INK, width=2))))
-    labelled = [] if phone else front[::-1]
-    for s, y in zip(labelled, spread([float(ends[s]) for s in labelled], (hi - lo + 2 * pad) / 21, hi + pad / 2), strict=True):
-        dot = "#FFFFFF" if s == BENCHMARK else colors[s]
-        notes.append(dict(x=1, xref="paper", y=y, xanchor="left", xshift=8, showarrow=False, align="left",
-                          text=f"<span style='color:{dot}'>●</span> {name_of(s)}  "
-                               f"<span style='color:{MUTED}'>{number(ends[s])}</span>"))
+        notes, verticals, dots = nifty_marks(wide[BENCHMARK], wide[BENCHMARK])
+        traces += dots
+    if not phone:
+        notes += end_labels([(name_of(s), "#FFFFFF" if s == BENCHMARK else colors[s], ends[s], ends[s]) for s in front],
+                            (hi - lo + 2 * pad) / 21, hi + pad / 2)
     return figure(traces, 560, dict(showgrid=False, hoverformat="%d %b %Y"), dict(range=[lo - pad, hi + pad], nticks=7),
                   margin=dict(l=8, r=8 if phone else 185, t=44, b=8), annotations=notes, shapes=verticals, showlegend=phone,
                   legend=dict(orientation="h", y=-0.1), hovermode="x unified" if unified else "closest")
@@ -1249,19 +1318,50 @@ def page_chart(app: App) -> None:
     if wide.empty:
         st.warning("There are no prices in this period. Choose a longer period or another stock.")
         return
-    colors = color_slots("_chart_colors", [s for s in wide if s != BENCHMARK])
-    names = ", ".join(app.name(s) for s in wide)
-    show(line_chart(wide, colors, app.name, on_phone()), f"Prices of {names} from {day(start)} to {day(end)}")
-    if others:
-        st.caption("Every line starts at 1,000, so you can compare growth directly.")
-        late = [f"{app.name(s)} ({day(first)})" for s in wide if (first := wide[s].first_valid_index()) > wide.index[0]]
-        if late:
-            st.caption(f"Prices start later for {', '.join(late)}. These lines start at 1,000 on that day.")
+    panels = app.market.panels
+    if stock in wide and set(others) <= {BENCHMARK} and all(c in panels for c in CANDLE):
+        show_candles(app, stock, BENCHMARK in wide, start, end)
     else:
-        st.caption(f"Closing price in rupees. It changed {gain(wide)[stock]:+.1f}% in this period. Add a stock above to compare growth.")
+        colors = color_slots("_chart_colors", [s for s in wide if s != BENCHMARK])
+        names = ", ".join(app.name(s) for s in wide)
+        show(line_chart(wide, colors, app.name, on_phone()), f"Prices of {names} from {day(start)} to {day(end)}")
+        if others:
+            st.caption("Every line starts at 1,000, so you can compare growth directly.")
+            late = [f"{app.name(s)} ({day(first)})" for s in wide if (first := wide[s].first_valid_index()) > wide.index[0]]
+            if late:
+                st.caption(f"Prices start later for {', '.join(late)}. These lines start at 1,000 on that day.")
+        show_numbers(wide, app.name, "numbers_chart")
     if missing:
         st.caption(f"No prices in this period for {', '.join(missing)}.")
-    show_numbers(wide, app.name, "numbers_chart")
+
+
+def show_candles(app: App, stock: str, with_nifty: bool, start, end) -> None:
+    panels = app.market.panels
+    prices = pd.DataFrame({c: panels[c][stock] for c in (*CANDLE, "Volume") if c in panels}).loc[start:end].dropna(subset=CANDLE)
+    if prices.empty:
+        st.warning("There are no open, high and low prices in this period. Choose a longer period or another stock.")
+        return
+    shown = st.pills("Moving averages", list(AVERAGES), selection_mode="multi", default=list(AVERAGES), key="chart_averages",
+                     format_func=lambda n: f"{n}-day", help="Average closing price over the last 20, 50 or 200 trading days. "
+                     "Click one to hide or show it.", **KEEP)
+    history = moving_averages(panels["Close"][stock], sorted(shown))
+    averages = history.reindex(prices.index)
+    nifty = panels["Close"][BENCHMARK].reindex(prices.index) if with_nifty else None
+    if nifty is not None and nifty.isna().all():
+        nifty = None
+    show(candle_chart(prices, averages, stock, nifty, on_phone()), f"Daily candles and volume of {stock} from {day(start)} to {day(end)}")
+    st.caption(f"Prices are in rupees. {stock} changed {gain(prices[['Close']])['Close']:+.1f}% in this period. "
+               "Green days closed at or above their opening price, red days below it.")
+    if nifty is not None:
+        st.caption("The dotted white line is the Nifty 50, scaled to start at the stock's first close. Its labels show the real index level.")
+    for label in averages:
+        first = history[label].first_valid_index()
+        if first is None or first > prices.index[-1]:
+            st.caption(f"There are not enough prices yet for the {label}.")
+        elif first > prices.index[0]:
+            st.caption(f"The {label} starts on {day(first)}, because it needs that many trading days of prices first.")
+    table = prices.join(averages)
+    show_numbers(table if nifty is None else table.assign(**{"Nifty 50": nifty}), str, "numbers_chart")
 
 
 def page_heatmap(app: App) -> None:
@@ -1497,6 +1597,9 @@ def self_test() -> None:
         assert table.at["A", "Year"] == 25 and np.isnan(table.at["FLAT", "Year"])  # 999 is older than 52 weeks
         assert round(table.at["A", "Return1M"], 6) == -50 and round(table.at["A", "Return3M"], 6) == 50 and round(table.at["A", "ReturnAll"], 2) == -98.5
         assert summary(m, ["TJI_A"], pd.Timestamp("2027-01-01"), None).empty  # no trading days in the period
+        smooth = moving_averages(pd.Series([1, np.nan, *range(2, 22)]), [20, 50])
+        assert smooth["20-day average"].dropna().tolist() == [10.5, 11.5] and smooth["50-day average"].isna().all()
+        assert scaled_to(pd.Series([np.nan, 50, 100]), pd.Series([10, 11, 12])).tolist()[1:] == [10, 20]
         gone = with_missing(summary(m, ["TJI_A"], DAYS[3], DAYS[5]), ["GONE", "TJI_A"])
         assert list(gone.index) == ["TJI_A", "GONE"] and gone.at["GONE", "Trend"] == [] and np.isnan(gone.at["GONE", "Score"])
         gaps = Market({"Close": pd.DataFrame({"A": [1, np.nan], "B": [np.nan] * 2}, index=DAYS[:2])}, None)
